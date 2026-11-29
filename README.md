@@ -43,7 +43,7 @@ no extra permissions; *write* is a Read-and-write key, plus the named permission
 | `get_reading_statistics` | read | Reading reports: daily reading, heatmap, peak hours, pace, completions, time per genre, … |
 | `get_reading_history` | read | Your read-throughs with dates and outcomes, period summaries, a book's session stats |
 | `get_annotations` | read | Your highlights, notes and bookmarks in a book |
-| `set_read_status` / `bulk_set_read_status` | write | Set reading status (reading, read, abandoned, …), with optional start/finish dates |
+| `set_read_status` / `bulk_set_read_status` | write | Set reading status (reading, read, abandoned, …), with optional start/finish dates; `set_read_status` also takes a search selection |
 | `set_reading_progress` | write | Record your position in a book file |
 | `reset_progress` | write | Clear reading positions, or the whole reading state (destructive) |
 
@@ -60,12 +60,28 @@ no extra permissions; *write* is a Read-and-write key, plus the named permission
 | `isbn_lookup` | read | Look up an ISBN with the server's metadata providers |
 | `fetch_metadata_candidates` | read | Candidate metadata for a book from the providers (review, then apply) |
 | `update_book_metadata` | write + `library_edit_metadata` | Edit a book's metadata: only the fields you pass; `clear_fields` empties fields |
-| `add_tags` / `remove_tags` | write + `library_edit_metadata` | Add/remove tags on books (merge; skips books with tags locked) |
-| `add_genres` / `remove_genres` | write + `library_edit_metadata` | Add/remove genres on books (merge; skips books with genres locked) |
-| `bulk_update_metadata` | write + `library_edit_metadata` | Patch many books at once (tags, genres, any field, clears), using BookOrbit's bulk edit where it can |
-| `set_field_locks` | write + `library_edit_metadata` | Lock/unlock fields (or `all`) so curated values survive refreshes |
-| `set_personal_rating` | write + `library_edit_metadata` | Set or clear your 1-5 rating |
-| `refresh_metadata` | write + `library_edit_metadata` | Re-fetch metadata from providers: preview by default, apply with `preview=False` |
+| `add_tags` / `remove_tags` | write + `library_edit_metadata` | Add/remove tags on books or a search selection (merge; skips books with tags locked) |
+| `add_genres` / `remove_genres` | write + `library_edit_metadata` | Add/remove genres on books or a search selection (merge; skips books with genres locked) |
+| `bulk_update_metadata` | write + `library_edit_metadata` | Patch many books, or every book matching a search, at once (tags, genres, narrators, series memberships, any field, clears), using BookOrbit's bulk edit where it can |
+| `set_field_locks` | write + `library_edit_metadata` | Lock/unlock fields (or `all`, also on a search selection) so curated values survive refreshes |
+| `set_personal_rating` | write + `library_edit_metadata` | Set or clear your 1-5 rating on books or a search selection |
+| `refresh_metadata` | write + `library_edit_metadata` | Re-fetch metadata from providers for books or a search selection: preview by default, apply with `preview=False` |
+
+### Metadata fetch job
+
+BookOrbit's background job queues books that match a rule (low metadata score, missing
+fields, never fetched) and fetches their metadata one book at a time. The rule is
+global, with optional per-library overrides.
+
+| Tool | Key | What it does |
+|---|---|---|
+| `get_metadata_fetch_status` | read + `manage_metadata_config` | Queued, processing and failed counts, paused or not, current run progress |
+| `get_metadata_fetch_config` | read + `manage_metadata_config` | The global rule and each library's effective rule, override and last run |
+| `preview_metadata_fetch` | read + `manage_metadata_config` | What a rule (saved, or with changes you try) would match: counts per condition and field, sample books |
+| `get_metadata_fetch_failures` | read + `manage_metadata_config` | Books the job failed on, with the error |
+| `update_metadata_fetch_config` | write + `manage_metadata_config` | Change the global rule or a library's override (only what you pass); reset an override |
+| `run_metadata_fetch` | write + `manage_metadata_config` | Queue every matching book, in all libraries or one: dry run by default |
+| `control_metadata_fetch` | write + `manage_metadata_config` | Pause, resume, cancel (drop the queue) or retry failed books |
 
 ### Collections and library maintenance
 
@@ -93,6 +109,15 @@ so lock curated fields with `set_field_locks` and unlock them before editing. On
 library with file writing enabled, BookOrbit also writes metadata changes into the book
 files.
 
+**Bulk writes on a search.** The bulk write tools take `selection` instead of
+`book_ids`: search_books `query` and `filters` and/or a `library_id` (or `{"all": true}`),
+resolved by BookOrbit on the server. A selection write is two steps: the first call is a
+dry run that returns how many books match and a sample; the write only happens with
+`dry_run=False` and `expected_count` set to that count, and is refused if the count
+changed in between. With a selection, `bulk_update_metadata` writes only the fields
+BookOrbit's bulk edit supports (tags, genres, narrators, authors, series, publisher,
+language, published year).
+
 **Metadata lookups.** `fetch_metadata_candidates` and `isbn_lookup` use the metadata
 providers enabled on your server (Google Books, Goodreads, Amazon, OpenLibrary, …). With
 only a `book_id`, `fetch_metadata_candidates` searches with the book's own stored
@@ -102,8 +127,8 @@ metadata. Both report each provider as `ok`, `empty` (ran, no match), `timeout` 
 fields, so include the provider that owns the field you want to fill.
 `refresh_metadata` previews by default; check the preview before applying.
 
-**Long-running jobs.** `refresh_library` and `find_duplicates` start background jobs on
-the server. Both can wait for the result; `find_duplicates` returns a `scan_id` to call
+**Long-running jobs.** `refresh_library`, `find_duplicates` and `run_metadata_fetch`
+start background jobs on the server. Both can wait for the result; `find_duplicates` returns a `scan_id` to call
 back with if the scan outlasts `wait_seconds`.
 
 ## Setup

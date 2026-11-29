@@ -1096,34 +1096,89 @@ def _metadata_body(
 
 
 async def _bulk_edit(
-    book_ids: list[int], field: Literal["tags", "genres"], mode: str, values: list[str]
+    book_ids: list[int] | None,
+    field: Literal["tags", "genres"],
+    mode: str,
+    values: list[str],
+    *,
+    selection: dict[str, Any] | None = None,
+    dry_run: bool = True,
+    expected_count: int | None = None,
 ) -> dict[str, Any]:
-    """Add or remove tag/genre names on books with POST /books/bulk-edit-metadata,
-    which skips books where that field is locked. Returns
-    {book_ids, updated_books, skipped_locked}."""
-    if not book_ids:
-        raise BookOrbitError("Pass at least one book id.")
+    """Add or remove tag/genre names on books (explicit ids or a selection) with
+    POST /books/bulk-edit-metadata, which skips books where that field is locked.
+    Returns {book_ids | matched, updated_books, skipped_locked}, or a dry run."""
     values = [v for v in values if isinstance(v, str) and v.strip()]
     if not values:
         raise BookOrbitError(f"Pass at least one {field[:-1]} name.")
+    target = await _bulk_target(
+        book_ids,
+        selection,
+        dry_run=dry_run,
+        expected_count=expected_count,
+        action=f"{mode} {field} {values}",
+    )
+    if target.dry_run is not None:
+        return target.dry_run
     result = await client.post(
         "/api/v1/books/bulk-edit-metadata",
-        json={"bookIds": book_ids, "fields": {field: {"mode": mode, "values": values}}},
+        json={**target.body(), "fields": {field: {"mode": mode, "values": values}}},
     )
     field_result = ((result or {}).get("fields") or {}).get(field) or {}
+    who: dict[str, Any] = (
+        {"matched": target.matched} if target.selection else {"book_ids": target.book_ids}
+    )
     return {
-        "book_ids": book_ids,
+        **who,
         "updated_books": (result or {}).get("updatedBooks", 0),
         "skipped_locked": field_result.get("skippedLocked", 0),
     }
 
 
-_PATCH_KEYS = ("tags", "genres", "metadata", "clear_fields")
+_PATCH_KEYS = ("tags", "genres", "narrators", "metadata", "clear_fields")
+# Patch keys that merge names into a list field: {"add": [...], "remove": [...]}.
+_MERGE_LIST_FIELDS = ("tags", "genres", "narrators")
 # Fields POST /books/bulk-edit-metadata can set on many books in one call.
 _BULK_SCALAR_FIELDS = ("seriesName", "publisher", "language", "publishedYear")
-_BULK_LIST_FIELDS = ("authors", "genres", "tags")
+_BULK_LIST_FIELDS = ("authors", "genres", "tags", "narrators")
+# Fields only bulk edit writes: PATCH /books/:id/metadata has no top-level `narrators`
+# (they sit inside audioMetadata there).
+_BULK_ONLY_FIELDS = ("narrators",)
+# Keys of one BookSeriesMembershipDto.
+_SERIES_MEMBERSHIP_KEYS = frozenset(("seriesName", "seriesIndex", "expectedBookCount"))
 # Book ids per bulk-edit call.
 BULK_CHUNK_SIZE = 500
+
+
+def _series_memberships(value: Any) -> list[dict[str, Any]]:
+    """Validate a seriesMemberships list (null clears, like [])."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise BookOrbitError(
+            'seriesMemberships takes a list of {"seriesName": str, "seriesIndex": str, '
+            '"expectedBookCount": int}.'
+        )
+    for i, m in enumerate(value):
+        if not isinstance(m, dict):
+            raise BookOrbitError(f"seriesMemberships[{i}] must be an object.")
+        bad = sorted(set(m) - _SERIES_MEMBERSHIP_KEYS)
+        if bad:
+            raise _unknown_fields_error(
+                f"seriesMemberships[{i}] key(s)", bad, _SERIES_MEMBERSHIP_KEYS
+            )
+        name = m.get("seriesName")
+        if not isinstance(name, str) or not name.strip():
+            raise BookOrbitError(f"seriesMemberships[{i}] needs a seriesName.")
+        index = m.get("seriesIndex")
+        if index is not None and not isinstance(index, str):
+            raise BookOrbitError(f'seriesMemberships[{i}].seriesIndex is a string, e.g. "1".')
+        count = m.get("expectedBookCount")
+        if count is not None and (type(count) is not int or count < 1):
+            raise BookOrbitError(
+                f"seriesMemberships[{i}].expectedBookCount must be a positive integer."
+            )
+    return value
 
 
 def _bulk_edit_plan(patch: dict) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -1132,20 +1187,35 @@ def _bulk_edit_plan(patch: dict) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     which BookOrbit can only write one book at a time.
 
     A patch may hold:
-      - tags / genres: {"add": [...], "remove": [...]} — merges.
-      - metadata: {field: value, ...} — any update_book_metadata field.
+      - tags / genres / narrators: {"add": [...], "remove": [...]} — merges.
+      - metadata: {field: value, ...} — any update_book_metadata field, plus
+        `narrators` (replaces the list).
       - clear_fields: [field, ...] — fields to empty.
     """
     if not isinstance(patch, dict) or not patch:
-        raise BookOrbitError("A patch needs at least one of: tags, genres, metadata, clear_fields.")
+        raise BookOrbitError(
+            "A patch needs at least one of: tags, genres, narrators, metadata, clear_fields."
+        )
     bad = sorted(set(patch) - set(_PATCH_KEYS))
     if bad:
         raise _unknown_fields_error("patch key(s)", bad, _PATCH_KEYS)
-    body = _metadata_body(patch.get("metadata"), patch.get("clear_fields"))
+    metadata = dict(patch.get("metadata") or {})
+    clear = list(patch.get("clear_fields") or [])
+    bulk_only: dict[str, Any] = {}
+    for field in _BULK_ONLY_FIELDS:
+        if field in metadata and field in clear:
+            raise BookOrbitError(f"Field(s) both set and cleared: {field}.")
+        if field in metadata:
+            bulk_only[field] = metadata.pop(field)
+        elif field in clear:
+            clear.remove(field)
+            bulk_only[field] = []
+    body = _metadata_body(metadata, clear)
+    body.update(bulk_only)
 
     merge: dict[str, Any] = {}  # add + replace + scalar sets: one call
     remove: dict[str, Any] = {}  # removals: a second call (one mode per field per call)
-    for field in ("tags", "genres"):
+    for field in _MERGE_LIST_FIELDS:
         ops = patch.get(field)
         if ops is None:
             continue
@@ -1159,7 +1229,17 @@ def _bulk_edit_plan(patch: dict) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         if field in body:
             if field in merge or field in remove:
                 raise BookOrbitError(f"'{field}' is both replaced and merged in one patch.")
-            merge[field] = {"mode": "replace", "values": body.pop(field)}
+            values = body.pop(field)
+            if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+                raise BookOrbitError(f"'{field}' takes a list of names.")
+            merge[field] = {"mode": "replace", "values": values}
+    if "seriesMemberships" in body:
+        if "seriesName" in body:
+            raise BookOrbitError(
+                "Set seriesName or seriesMemberships in one patch, not both: memberships "
+                "replace every series the book is in."
+            )
+        merge["seriesMemberships"] = _series_memberships(body.pop("seriesMemberships"))
     for field in _BULK_SCALAR_FIELDS:
         if field in body:
             merge[field] = {"value": body.pop(field)}
@@ -1198,6 +1278,177 @@ async def _apply_bulk_patch(
         except BookOrbitError as exc:
             failed.append({"book_id": book_id, "error": str(exc)})
     return updated, failed, skipped
+
+
+# --- Query selections for bulk writes ---------------------------------------
+#
+# Every BookOrbit bulk endpoint takes either `bookIds` or `query: {libraryId, filter,
+# q}` ("all books matching"), which the server resolves to ids itself. A selection
+# can reach thousands of real books, so a selection write is two steps: a dry run
+# (the default) returns the match count and a sample, and the write only goes ahead
+# with dry_run=False and `expected_count` equal to the current count.
+
+_SELECTION_KEYS = ("query", "filters", "library_id", "all")
+SELECTION_SAMPLE_SIZE = 10
+# Most books a selection is resolved to client-side, when one server-side resolution
+# is not enough (a patch that needs several bulk calls).
+SELECTION_RESOLVE_MAX = 20_000
+
+
+class Selection(BaseModel):
+    """A validated "all books matching" selection."""
+
+    q: str | None = None
+    filter: dict[str, Any] | None = None
+    library_id: int | None = None
+
+    def server_query(self) -> dict[str, Any]:
+        """The `query` object of a BookOrbit bulk request (BulkQuerySelectionDto)."""
+        out: dict[str, Any] = {}
+        if self.library_id is not None:
+            out["libraryId"] = self.library_id
+        if self.filter is not None:
+            out["filter"] = self.filter
+        if self.q:
+            out["q"] = self.q
+        return out
+
+    async def window(self, limit: int) -> tuple[list[dict[str, Any]], int]:
+        return await _books_window(
+            offset=0,
+            limit=limit,
+            filter=self.filter,
+            q=self.q,
+            library_id=self.library_id,
+            sort=[sort_by("title")],
+        )
+
+    async def count(self) -> int:
+        return (await self.window(1))[1]
+
+    async def resolve_ids(self, expected: int, ctx: Context | None = None) -> list[int]:
+        """Every matching book id, for writes that need a fixed set of books."""
+        if expected > SELECTION_RESOLVE_MAX:
+            raise BookOrbitError(
+                f"This write needs the {expected} matching books listed one by one, which is "
+                f"capped at {SELECTION_RESOLVE_MAX}. Narrow the selection or split the patch "
+                "into one call per change."
+            )
+        ids: list[int] = []
+        async for page in client.iter_book_pages(
+            max_books=expected + 1,
+            filter=self.filter,
+            q=self.q,
+            library_id=self.library_id,
+            sort=[sort_by("title")],
+            ctx=ctx,
+        ):
+            ids += [c["id"] for c in page.get("items") or [] if isinstance(c.get("id"), int)]
+        return list(dict.fromkeys(ids))
+
+
+async def _parse_selection(selection: dict[str, Any]) -> Selection:
+    """Validate a tool's `selection` argument: search_books `query` / `filters`,
+    `library_id`, or {"all": true} for every book the key can see."""
+    if not isinstance(selection, dict) or not selection:
+        raise BookOrbitError(
+            'selection takes {"query": str, "filters": {...}, "library_id": int} '
+            '(any of them) or {"all": true}.'
+        )
+    unknown = sorted(set(selection) - set(_SELECTION_KEYS))
+    if unknown:
+        raise BookOrbitError(
+            f"Unknown selection key(s): {', '.join(unknown)}. Valid: {', '.join(_SELECTION_KEYS)}."
+        )
+    q = selection.get("query") or None
+    if q is not None and not isinstance(q, str):
+        raise BookOrbitError("selection.query must be a string.")
+    library_id = selection.get("library_id")
+    if library_id is not None and (
+        not isinstance(library_id, int) or isinstance(library_id, bool) or library_id < 1
+    ):
+        raise BookOrbitError("selection.library_id must be a positive integer.")
+    flt = await _search_filter(selection.get("filters") or {})
+    everything = selection.get("all")
+    if everything not in (None, True, False):
+        raise BookOrbitError("selection.all must be true or false.")
+    narrowed = q is not None or flt is not None or library_id is not None
+    if everything and narrowed:
+        raise BookOrbitError("selection.all can't be combined with query, filters or library_id.")
+    if not everything and not narrowed:
+        raise BookOrbitError(
+            "This selection matches every book. Pass query, filters or library_id to narrow "
+            'it, or {"all": true} if every book is really meant.'
+        )
+    return Selection(q=q, filter=flt, library_id=library_id)
+
+
+class Target(BaseModel):
+    """Where a bulk write goes: explicit ids, or a confirmed selection. `dry_run` is
+    set (and the write must not happen) when the caller only asked for a preview."""
+
+    book_ids: list[int] | None = None
+    selection: Selection | None = None
+    matched: int = 0
+    dry_run: dict[str, Any] | None = None
+
+    def body(self) -> dict[str, Any]:
+        if self.selection is not None:
+            return {"query": self.selection.server_query()}
+        return {"bookIds": list(self.book_ids or [])}
+
+
+async def _bulk_target(
+    book_ids: list[int] | None,
+    selection: dict[str, Any] | None,
+    *,
+    dry_run: bool,
+    expected_count: int | None,
+    action: str,
+) -> Target:
+    """Resolve a bulk tool's target. With `book_ids`, write to exactly those. With a
+    `selection`, a dry run returns the count and a sample; a write needs
+    `expected_count` equal to the number of books matching right now."""
+    if book_ids and selection:
+        raise BookOrbitError("Pass book_ids or selection, not both.")
+    if not selection:
+        if not book_ids:
+            raise BookOrbitError("Pass at least one book id, or a selection.")
+        return Target(book_ids=list(book_ids), matched=len(book_ids))
+
+    sel = await _parse_selection(selection)
+    if dry_run:
+        cards, total = await sel.window(SELECTION_SAMPLE_SIZE)
+        preview: dict[str, Any] = {
+            "dry_run": True,
+            "action": action,
+            "matched": total,
+            "sample": [
+                {"id": s.id, "title": s.title, "authors": s.authors}
+                for s in map(_summarize_card, cards)
+            ],
+        }
+        preview["next_step"] = (
+            "Nothing matches; nothing would change."
+            if total == 0
+            else f"To apply, call again with dry_run=false and expected_count={total}."
+        )
+        return Target(selection=sel, matched=total, dry_run=preview)
+
+    if expected_count is None or isinstance(expected_count, bool):
+        raise BookOrbitError(
+            "A selection write needs expected_count: run it with dry_run=true first and "
+            "pass the `matched` count it reports."
+        )
+    total = await sel.count()
+    if total != expected_count:
+        raise BookOrbitError(
+            f"The selection now matches {total} books, not {expected_count}; nothing was "
+            "written. Run the dry run again and check the books before applying."
+        )
+    if total == 0:
+        raise BookOrbitError("The selection matches no books; nothing to write.")
+    return Target(selection=sel, matched=total)
 
 
 # --- MCP server -------------------------------------------------------------
@@ -1364,76 +1615,183 @@ async def update_book_metadata(
     return await client.patch(f"/api/v1/books/{book_id}/metadata", json=body)
 
 
+_SELECTION_DOC = """
+    Instead of `book_ids`, `selection` targets every book matching search_books
+    `query` and `filters` and/or `library_id` (or {"all": true}). With a selection,
+    `dry_run` (the default) writes nothing and returns how many books match and a
+    sample; apply with dry_run=False and `expected_count` set to that count (refused
+    if the count changed since). `dry_run` is ignored with book_ids."""
+
+
+def _with_selection_doc(fn: Callable[..., Any]) -> Callable[..., Any]:
+    fn.__doc__ = (fn.__doc__ or "").rstrip() + "\n" + _SELECTION_DOC
+    return fn
+
+
 @mcp.tool(annotations={"idempotentHint": True, "title": "Set read status"})
+@_with_selection_doc
 async def set_read_status(
-    book_ids: list[int],
     status: ReadStatus,
+    book_ids: list[int] | None = None,
     started_at: str | None = None,
     finished_at: str | None = None,
+    selection: dict | None = None,
+    dry_run: bool = True,
+    expected_count: int | None = None,
 ) -> dict:
     """Set your reading status for one or more books: unread, want_to_read, reading,
     on_hold, rereading, read, skimmed or abandoned. Optionally record when you
-    started or finished (YYYY-MM-DD or an ISO timestamp). Returns {book_ids, status}."""
-    if not book_ids:
-        raise BookOrbitError("Pass at least one book id.")
-    body: dict[str, Any] = {"bookIds": book_ids, "status": status}
+    started or finished (YYYY-MM-DD or an ISO timestamp). Returns {book_ids, status}
+    (or {matched, status} for a selection)."""
+    fields: dict[str, Any] = {"status": status}
     for key, value in (("startedAt", started_at), ("finishedAt", finished_at)):
         if value is not None:
             if not _DATE_INPUT_RE.match(value):
                 raise BookOrbitError(f"{key} must be YYYY-MM-DD or an ISO timestamp.")
-            body[key] = value
-    await client.post("/api/v1/books/bulk-set-status", json=body)
-    return {"book_ids": book_ids, "status": status}
+            fields[key] = value
+    target = await _bulk_target(
+        book_ids,
+        selection,
+        dry_run=dry_run,
+        expected_count=expected_count,
+        action=f"set read status {status}",
+    )
+    if target.dry_run is not None:
+        return target.dry_run
+    await client.post("/api/v1/books/bulk-set-status", json={**target.body(), **fields})
+    if target.selection:
+        return {"matched": target.matched, "status": status}
+    return {"book_ids": target.book_ids, "status": status}
 
 
 @mcp.tool(annotations={"idempotentHint": True, "title": "Set personal rating"})
-async def set_personal_rating(book_ids: list[int], rating: int | None) -> dict:
+@_with_selection_doc
+async def set_personal_rating(
+    rating: int | None,
+    book_ids: list[int] | None = None,
+    selection: dict | None = None,
+    dry_run: bool = True,
+    expected_count: int | None = None,
+) -> dict:
     """Set your personal rating (1-5 stars) for one or more books, or pass null to
-    clear it. Needs the library_edit_metadata permission. Returns {book_ids, rating}."""
-    if not book_ids:
-        raise BookOrbitError("Pass at least one book id.")
+    clear it. Needs the library_edit_metadata permission. Returns {book_ids, rating}
+    (or {matched, rating} for a selection)."""
     if rating is not None and not 1 <= rating <= 5:
         raise BookOrbitError("rating must be 1 to 5, or null to clear it.")
-    await client.post("/api/v1/books/bulk-set-rating", json={"bookIds": book_ids, "rating": rating})
-    return {"book_ids": book_ids, "rating": rating}
+    target = await _bulk_target(
+        book_ids,
+        selection,
+        dry_run=dry_run,
+        expected_count=expected_count,
+        action=f"set personal rating {rating}",
+    )
+    if target.dry_run is not None:
+        return target.dry_run
+    await client.post("/api/v1/books/bulk-set-rating", json={**target.body(), "rating": rating})
+    if target.selection:
+        return {"matched": target.matched, "rating": rating}
+    return {"book_ids": target.book_ids, "rating": rating}
 
 
 @mcp.tool(annotations={"idempotentHint": True, "destructiveHint": False, "title": "Add tags"})
-async def add_tags(book_ids: list[int], tags: list[str]) -> dict:
+@_with_selection_doc
+async def add_tags(
+    tags: list[str],
+    book_ids: list[int] | None = None,
+    selection: dict | None = None,
+    dry_run: bool = True,
+    expected_count: int | None = None,
+) -> dict:
     """Add tags to books, keeping their existing tags (idempotent). Books whose tags
     are locked are skipped and counted in `skipped_locked`. Returns {book_ids,
     updated_books, skipped_locked}."""
-    return await _bulk_edit(book_ids, "tags", "add", tags)
+    return await _bulk_edit(
+        book_ids,
+        "tags",
+        "add",
+        tags,
+        selection=selection,
+        dry_run=dry_run,
+        expected_count=expected_count,
+    )
 
 
 @mcp.tool(annotations={"idempotentHint": True, "title": "Remove tags"})
-async def remove_tags(book_ids: list[int], tags: list[str]) -> dict:
+@_with_selection_doc
+async def remove_tags(
+    tags: list[str],
+    book_ids: list[int] | None = None,
+    selection: dict | None = None,
+    dry_run: bool = True,
+    expected_count: int | None = None,
+) -> dict:
     """Remove tags from books (idempotent; tags a book doesn't have are ignored).
     Books whose tags are locked are skipped. Returns {book_ids, updated_books,
     skipped_locked}."""
-    return await _bulk_edit(book_ids, "tags", "remove", tags)
+    return await _bulk_edit(
+        book_ids,
+        "tags",
+        "remove",
+        tags,
+        selection=selection,
+        dry_run=dry_run,
+        expected_count=expected_count,
+    )
 
 
 @mcp.tool(annotations={"idempotentHint": True, "destructiveHint": False, "title": "Add genres"})
-async def add_genres(book_ids: list[int], genres: list[str]) -> dict:
+@_with_selection_doc
+async def add_genres(
+    genres: list[str],
+    book_ids: list[int] | None = None,
+    selection: dict | None = None,
+    dry_run: bool = True,
+    expected_count: int | None = None,
+) -> dict:
     """Add genres to books, keeping their existing genres (idempotent). Books whose
     genres are locked are skipped. Returns {book_ids, updated_books, skipped_locked}."""
-    return await _bulk_edit(book_ids, "genres", "add", genres)
+    return await _bulk_edit(
+        book_ids,
+        "genres",
+        "add",
+        genres,
+        selection=selection,
+        dry_run=dry_run,
+        expected_count=expected_count,
+    )
 
 
 @mcp.tool(annotations={"idempotentHint": True, "title": "Remove genres"})
-async def remove_genres(book_ids: list[int], genres: list[str]) -> dict:
+@_with_selection_doc
+async def remove_genres(
+    genres: list[str],
+    book_ids: list[int] | None = None,
+    selection: dict | None = None,
+    dry_run: bool = True,
+    expected_count: int | None = None,
+) -> dict:
     """Remove genres from books (idempotent). Books whose genres are locked are
     skipped. Returns {book_ids, updated_books, skipped_locked}."""
-    return await _bulk_edit(book_ids, "genres", "remove", genres)
+    return await _bulk_edit(
+        book_ids,
+        "genres",
+        "remove",
+        genres,
+        selection=selection,
+        dry_run=dry_run,
+        expected_count=expected_count,
+    )
 
 
 @mcp.tool(annotations={"idempotentHint": True, "title": "Set metadata field locks"})
 async def set_field_locks(
-    book_ids: list[int],
+    book_ids: list[int] | None = None,
     lock: list[str] | None = None,
     unlock: list[str] | None = None,
-) -> list[dict]:
+    selection: dict | None = None,
+    dry_run: bool = True,
+    expected_count: int | None = None,
+) -> list[dict] | dict:
     """Lock or unlock metadata fields so curated values survive metadata refreshes.
 
     Field names: title, subtitle, authors, description, publisher, publishedYear,
@@ -1441,21 +1799,43 @@ async def set_field_locks(
     rating, communityRating, cover, provider ids (goodreadsId, amazonId, ...),
     audiobook and comic fields. Pass ["all"] as `lock` or `unlock` to lock or unlock
     every field. Other locks on the book are kept. Returns [{book_id, locked_fields}].
+
+    Instead of `book_ids`, `selection` (search_books `query` and `filters` and/or
+    `library_id`, or {"all": true}) locks or unlocks every field of every matching
+    book; it only takes ["all"]. With a selection, `dry_run` (the default) writes
+    nothing and returns how many books match and a sample; apply with dry_run=False
+    and `expected_count` set to that count. Returns {matched, locked}.
     """
     lock, unlock = list(lock or []), list(unlock or [])
-    if not book_ids:
-        raise BookOrbitError("Pass at least one book id.")
     if not lock and not unlock:
         raise BookOrbitError("Provide at least one field in `lock` or `unlock`.")
-    if "all" in lock or "all" in unlock:
-        if lock and unlock or lock not in ([], ["all"]) or unlock not in ([], ["all"]):
-            raise BookOrbitError('"all" must be the only entry, in `lock` or in `unlock`.')
-        locked = bool(lock)
-        await client.post(
-            "/api/v1/books/bulk-set-metadata-lock", json={"bookIds": book_ids, "locked": locked}
+    every = "all" in lock or "all" in unlock
+    if every and (lock and unlock or lock not in ([], ["all"]) or unlock not in ([], ["all"])):
+        raise BookOrbitError('"all" must be the only entry, in `lock` or in `unlock`.')
+    if selection and not every:
+        raise BookOrbitError(
+            'With a selection, lock or unlock ["all"]; per-field locks need book_ids.'
         )
+    if every:
+        locked = bool(lock)
+        target = await _bulk_target(
+            book_ids,
+            selection,
+            dry_run=dry_run,
+            expected_count=expected_count,
+            action="lock every field" if locked else "unlock every field",
+        )
+        if target.dry_run is not None:
+            return target.dry_run
+        await client.post(
+            "/api/v1/books/bulk-set-metadata-lock", json={**target.body(), "locked": locked}
+        )
+        if target.selection:
+            return {"matched": target.matched, "locked": locked}
         fields = list(METADATA_LOCK_FIELDS) if locked else []
-        return [{"book_id": b, "locked_fields": fields} for b in book_ids]
+        return [{"book_id": b, "locked_fields": fields} for b in target.book_ids or []]
+    if not book_ids:
+        raise BookOrbitError("Pass at least one book id.")
     bad = sorted(set(lock + unlock) - set(METADATA_LOCK_FIELDS))
     if bad:
         raise _unknown_fields_error("lock field(s)", bad, METADATA_LOCK_FIELDS)
@@ -1827,35 +2207,130 @@ async def ping() -> dict:
 # ---- Bulk & additive writes ------------------------------------------------
 
 
+def _selection_payloads(patch: dict) -> list[dict[str, Any]]:
+    """The bulk-edit payloads of a patch meant for a selection, which can only
+    carry bulk-edit fields."""
+    payloads, body = _bulk_edit_plan(patch)
+    if body:
+        raise BookOrbitError(
+            f"With a selection, only bulk-edit fields can be written "
+            f"({', '.join(_BULK_EDITABLE)}); {', '.join(sorted(body))} must be written "
+            "per book: pass book_ids instead."
+        )
+    return payloads
+
+
+async def _apply_selection_patch(
+    target: Target, payloads: list[dict[str, Any]], ctx: Context | None
+) -> dict[str, Any]:
+    """Apply bulk-edit payloads to a confirmed selection. A patch that needs two
+    bulk calls (adds and removes) is applied to the ids the selection resolves to
+    now, so the second call can't reach different books than the first."""
+    assert target.selection is not None
+    chunks: list[list[dict[str, Any]]]
+    if len(payloads) == 1:
+        chunks = [[{"query": target.selection.server_query(), "fields": payloads[0]}]]
+    else:
+        ids = await target.selection.resolve_ids(target.matched, ctx)
+        if len(ids) != target.matched:
+            raise BookOrbitError(
+                f"The selection changed while it was being listed ({len(ids)} books, not "
+                f"{target.matched}); nothing was written. Run the dry run again."
+            )
+        chunks = [
+            [
+                {"bookIds": ids[i : i + BULK_CHUNK_SIZE], "fields": fields}
+                for i in range(0, len(ids), BULK_CHUNK_SIZE)
+            ]
+            for fields in payloads
+        ]
+    calls: list[dict[str, Any]] = []
+    skipped: Counter[str] = Counter()
+    for call_bodies in chunks:
+        updated = 0
+        for req in call_bodies:
+            result = await client.post("/api/v1/books/bulk-edit-metadata", json=req) or {}
+            updated += int(result.get("updatedBooks") or 0)
+            for field, r in (result.get("fields") or {}).items():
+                skipped[field] += int((r or {}).get("skippedLocked") or 0)
+        calls.append({"fields": sorted(call_bodies[0]["fields"]), "updated_books": updated})
+    return {"matched": target.matched, "calls": calls, "skipped_locked": dict(skipped)}
+
+
+_BULK_EDITABLE = (
+    "tags",
+    "genres",
+    "narrators",
+    "authors",
+    "seriesName",
+    "seriesMemberships",
+    "publisher",
+    "language",
+    "publishedYear",
+)
+
+
 @mcp.tool(annotations={"title": "Bulk update metadata"})
 async def bulk_update_metadata(
     book_ids: list[int] | None = None,
     patch: dict | None = None,
     items: list[dict] | None = None,
+    selection: dict | None = None,
+    dry_run: bool = True,
+    expected_count: int | None = None,
     ctx: Context | None = None,
 ) -> dict:
     """Apply metadata patches to many books in one call.
 
-    Either pass `book_ids` + a single `patch` (applied to all), or `items`
-    (`[{"book_id": int, "patch": {...}}]`) for per-book patches — not both.
+    Pass `book_ids` + a single `patch` (applied to all), `items`
+    (`[{"book_id": int, "patch": {...}}]`) for per-book patches, or `selection` +
+    `patch` for every book matching a search.
     A `patch` may combine:
-      - "tags"/"genres": {"add": [...], "remove": [...]} — merges.
+      - "tags"/"genres"/"narrators": {"add": [...], "remove": [...]} — merges.
       - "metadata": {field: value, ...} — any update_book_metadata field (isbn13,
-        language, publisher, seriesName, ...); only those fields are written.
+        language, publisher, seriesName, ...), plus "narrators": [names] (replaces
+        the list); only those fields are written. "seriesMemberships":
+        [{"seriesName", "seriesIndex", "expectedBookCount"}] replaces every series a
+        book is in (expectedBookCount is shared by all books of that series).
       - "clear_fields": [field, ...] — fields to empty.
 
-    Books that share a patch are written together: tags, genres, authors, series
-    name, publisher, language and published year go through BookOrbit's bulk edit
-    (a few calls however many books), other fields one book at a time. Bulk edit
-    skips books where a field is locked; `skipped_locked` counts those per field.
-    Partial success is reported per book; one bad id never fails the batch. For read
-    status use bulk_set_read_status. Returns {updated:[ids], failed:[{book_id,
-    error}], skipped_locked:{field: count}}.
+    `selection` takes search_books `query` and `filters`, and/or `library_id`, or
+    {"all": true}. With a selection, `dry_run` (the default) writes nothing and
+    returns how many books match and a sample; apply with dry_run=False and
+    `expected_count` set to that count (refused if the count changed). Only
+    bulk-edit fields can be written to a selection: tags, genres, narrators,
+    authors, seriesName, seriesMemberships, publisher, language, publishedYear.
+    `dry_run` is ignored with book_ids or items.
+
+    Books that share a patch are written together: the bulk-edit fields above go
+    through BookOrbit's bulk edit (a few calls however many books), other fields
+    one book at a time. Bulk edit skips books where a field is locked;
+    `skipped_locked` counts those per field. Partial success is reported per book;
+    one bad id never fails the batch. For read status use bulk_set_read_status.
+    Returns {updated:[ids], failed:[{book_id, error}], skipped_locked:{field:
+    count}}, or for a selection {matched, calls:[{fields, updated_books}],
+    skipped_locked}.
     """
+    if selection:
+        if items or book_ids:
+            raise BookOrbitError("Pass selection+patch, book_ids+patch OR items, not several.")
+        if not patch:
+            raise BookOrbitError("A selection needs a patch.")
+        payloads = _selection_payloads(patch)  # validate before counting
+        target = await _bulk_target(
+            None,
+            selection,
+            dry_run=dry_run,
+            expected_count=expected_count,
+            action="bulk_update_metadata",
+        )
+        if target.dry_run is not None:
+            return target.dry_run
+        return await _apply_selection_patch(target, payloads, ctx)
     if items and (book_ids or patch):
         raise BookOrbitError("Pass either book_ids+patch OR items, not both.")
     if not items and not (book_ids and patch):
-        raise BookOrbitError("Provide book_ids+patch, or items.")
+        raise BookOrbitError("Provide book_ids+patch, selection+patch, or items.")
 
     work: list[dict[str, Any]] = (
         items if items else [{"book_id": bid, "patch": patch} for bid in (book_ids or [])]
@@ -2650,13 +3125,14 @@ METADATA_REFRESH_TIMEOUT = 600.0
 REFRESH_PREVIEW_MAX = 10
 
 
-async def _stream_bulk_refresh(body: dict[str, Any], ctx: Context | None) -> dict[str, Any]:
+async def _stream_bulk_refresh(
+    body: dict[str, Any], total: int, ctx: Context | None
+) -> dict[str, Any]:
     """POST a bulk refresh and read its server-sent events to the end: one event per
     book ({bookId, success, error?}), then {done: true, processed, failed}."""
     succeeded: list[int] = []
     failed: list[dict[str, Any]] = []
     final: dict[str, Any] = {}
-    total = len(body["bookIds"])
     headers = {**client.auth_headers(), "Accept": "text/event-stream"}
     try:
         async with client._http.stream(
@@ -2699,9 +3175,11 @@ async def _stream_bulk_refresh(body: dict[str, Any], ctx: Context | None) -> dic
 
 @mcp.tool(annotations={"destructiveHint": True, "openWorldHint": True, "title": "Refresh metadata"})
 async def refresh_metadata(
-    book_ids: list[int],
+    book_ids: list[int] | None = None,
     preview: bool = True,
     ignore_cache: bool = False,
+    selection: dict | None = None,
+    expected_count: int | None = None,
     ctx: Context | None = None,
 ) -> dict:
     """Re-fetch books' metadata from BookOrbit's metadata providers, following the
@@ -2715,10 +3193,27 @@ async def refresh_metadata(
     providers live instead of using BookOrbit's metadata cache. Needs the
     library_edit_metadata permission. Returns {previews} or {refreshed, failed,
     processed, completed}.
+
+    Instead of `book_ids`, `selection` targets every book matching search_books
+    `query` and `filters` and/or `library_id` (or {"all": true}). With a selection,
+    `preview` returns how many books match and a sample (preview single books with
+    book_ids); apply with preview=False and `expected_count` set to that count. For
+    a standing rule over whole libraries, see the metadata fetch job
+    (run_metadata_fetch).
     """
-    if not book_ids:
-        raise BookOrbitError("Pass at least one book id.")
-    if preview:
+    if selection:
+        target = await _bulk_target(
+            book_ids,
+            selection,
+            dry_run=preview,
+            expected_count=expected_count,
+            action="refresh metadata from providers",
+        )
+        if target.dry_run is not None:
+            return {"preview": True, **target.dry_run}
+    elif not book_ids:
+        raise BookOrbitError("Pass at least one book id, or a selection.")
+    elif preview:
         if len(book_ids) > REFRESH_PREVIEW_MAX:
             raise BookOrbitError(
                 f"Preview at most {REFRESH_PREVIEW_MAX} books per call (each asks the providers)."
@@ -2737,10 +3232,342 @@ async def refresh_metadata(
             except BookOrbitError as exc:
                 previews.append({"book_id": book_id, "error": str(exc)})
         return {"preview": True, "previews": previews}
-    body: dict[str, Any] = {"bookIds": list(book_ids)}
-    if ignore_cache:
-        body["ignoreCache"] = True
-    return {"preview": False, **await _stream_bulk_refresh(body, ctx)}
+    else:
+        target = Target(book_ids=list(book_ids), matched=len(book_ids))
+    body = {**target.body(), **({"ignoreCache": True} if ignore_cache else {})}
+    result = {"preview": False, **await _stream_bulk_refresh(body, target.matched, ctx)}
+    if target.selection is not None:
+        result["matched"] = target.matched
+    return result
+
+
+# ---- Library-wide metadata fetch job (/book-metadata-fetch) -----------------
+#
+# BookOrbit queues books that match a rule (low metadata score, missing fields, never
+# fetched) and fetches their metadata in the background, one book at a time. The
+# rule is global, with optional per-library overrides. Every route needs the
+# manage_metadata_config permission.
+
+_FETCH_PATH = "/api/v1/book-metadata-fetch"
+# ALL_METADATA_FIELDS: what the missingFields condition can look for.
+FETCH_MISSING_FIELDS = (
+    "title",
+    "subtitle",
+    "description",
+    "cover",
+    "audioCover",
+    "authors",
+    "publisher",
+    "isbn",
+    "publishedYear",
+    "language",
+    "pageCount",
+    "communityRating",
+    "seriesName",
+    "seriesIndex",
+    "genres",
+    "narrators",
+    "duration",
+    "abridged",
+)
+_CONDITION_KEYS: dict[str, frozenset[str]] = {
+    "scoreThreshold": frozenset(("enabled", "threshold")),
+    "missingFields": frozenset(("enabled", "fields")),
+    "neverFetched": frozenset(("enabled",)),
+}
+FETCH_PREVIEW_BOOKS_MAX = 24
+FETCH_FAILED_PAGE_MAX = 100
+_OVERRIDE_KEYS = ("enabled", "triggerOnImport", "conditions")
+
+
+def _validate_conditions(conditions: Any) -> dict[str, Any]:
+    """Validate fetch-rule condition changes given to a tool: any subset of the
+    conditions and their keys. Rules read back from the server are not re-checked,
+    so a newer server's extra missing-field names pass through."""
+    if not isinstance(conditions, dict):
+        raise BookOrbitError(
+            'conditions takes {"scoreThreshold": {"enabled", "threshold"}, '
+            '"missingFields": {"enabled", "fields"}, "neverFetched": {"enabled"}}.'
+        )
+    bad = sorted(set(conditions) - set(_CONDITION_KEYS))
+    if bad:
+        raise _unknown_fields_error("condition(s)", bad, _CONDITION_KEYS)
+    out: dict[str, Any] = {}
+    for name, keys in _CONDITION_KEYS.items():
+        cond = conditions.get(name)
+        if cond is None:
+            continue
+        if not isinstance(cond, dict):
+            raise BookOrbitError(f"conditions.{name} must be an object.")
+        bad = sorted(set(cond) - keys)
+        if bad:
+            raise _unknown_fields_error(f"conditions.{name} key(s)", bad, keys)
+        if "enabled" in cond and not isinstance(cond["enabled"], bool):
+            raise BookOrbitError(f"conditions.{name}.enabled must be true or false.")
+        if "threshold" in cond:
+            t = cond["threshold"]
+            if not isinstance(t, int) or isinstance(t, bool) or not 0 <= t <= 100:
+                raise BookOrbitError("conditions.scoreThreshold.threshold must be 0 to 100.")
+        if "fields" in cond:
+            fields = cond["fields"]
+            if not isinstance(fields, list):
+                raise BookOrbitError("conditions.missingFields.fields must be a list.")
+            bad = sorted(set(fields) - set(FETCH_MISSING_FIELDS))
+            if bad:
+                raise _unknown_fields_error("missing field(s)", bad, FETCH_MISSING_FIELDS)
+        out[name] = dict(cond)
+    return out
+
+
+def _merge_conditions(base: dict[str, Any] | None, change: dict[str, Any]) -> dict[str, Any]:
+    """Merge condition changes into existing ones, one condition at a time."""
+    merged = {k: dict(v) for k, v in (base or {}).items() if k in _CONDITION_KEYS}
+    for name, cond in change.items():
+        merged[name] = {**merged.get(name, {}), **cond}
+    return merged
+
+
+def _fetch_config_body(config: dict[str, Any]) -> dict[str, Any]:
+    """Keep only the keys UpdateBookMetadataFetchConfigDto accepts."""
+    return {
+        "enabled": config.get("enabled"),
+        "triggerOnImport": config.get("triggerOnImport"),
+        "conditions": {
+            k: dict(v) for k, v in (config.get("conditions") or {}).items() if k in _CONDITION_KEYS
+        },
+    }
+
+
+@mcp.tool(
+    annotations={"readOnlyHint": True, "idempotentHint": True, "title": "Metadata fetch status"}
+)
+async def get_metadata_fetch_status() -> dict:
+    """Status of BookOrbit's library-wide metadata fetch job: books queued,
+    processing and failed, whether the queue is paused, and the current run's
+    progress (sessionTotal, sessionDone, currentItemName). Needs the
+    manage_metadata_config permission."""
+    return await client.get(f"{_FETCH_PATH}/status") or {}
+
+
+@mcp.tool(
+    annotations={"readOnlyHint": True, "idempotentHint": True, "title": "Metadata fetch config"}
+)
+async def get_metadata_fetch_config(library_id: int | None = None) -> dict:
+    """The metadata fetch job's rule: which books get queued for a metadata fetch.
+
+    A rule is {enabled, triggerOnImport, conditions}. A book qualifies when any
+    enabled condition holds: scoreThreshold (metadata score below `threshold`,
+    0-100), missingFields (lacks any of `fields`) or neverFetched. Without
+    `library_id`, returns {global, libraries: [{libraryId, libraryName, effective
+    rule, override, lastRunAt, lastQueuedCount}]}; with it, that library's effective
+    rule, its override (null = inherits the global rule) and last run. Needs the
+    manage_metadata_config permission.
+    """
+    if library_id is not None:
+        return await client.get(f"{_FETCH_PATH}/config/libraries/{library_id}") or {}
+    return {
+        "global": await client.get(f"{_FETCH_PATH}/config") or {},
+        "libraries": await client.get(f"{_FETCH_PATH}/config/libraries") or [],
+    }
+
+
+@mcp.tool(annotations={"idempotentHint": True, "title": "Update metadata fetch config"})
+async def update_metadata_fetch_config(
+    library_id: int | None = None,
+    enabled: bool | None = None,
+    trigger_on_import: bool | None = None,
+    conditions: dict | None = None,
+    reset: bool = False,
+) -> dict:
+    """Change the metadata fetch job's rule, globally or for one library. Only what
+    you pass changes; the rest is kept.
+
+    With `enabled` and `trigger_on_import` both on, newly imported books that match
+    are queued automatically; manual runs (run_metadata_fetch) ignore both
+    switches. `conditions` takes any of {"scoreThreshold": {"enabled":
+    bool, "threshold": 0-100}, "missingFields": {"enabled": bool, "fields":
+    [...]}, "neverFetched": {"enabled": bool}}, merged per condition. Missing
+    fields: title, subtitle, description, cover, audioCover, authors, publisher,
+    isbn, publishedYear, language, pageCount, communityRating, seriesName,
+    seriesIndex, genres, narrators, duration, abridged.
+
+    With `library_id`, the change is stored as that library's override of the
+    global rule; `reset=True` drops the override so the library inherits the
+    global rule again. Changing the rule queues nothing by itself (see
+    run_metadata_fetch), but with trigger_on_import new imports are fetched and
+    written automatically. Needs the manage_metadata_config permission. Returns the
+    updated rule.
+    """
+    change = _validate_conditions(conditions) if conditions is not None else None
+    if reset:
+        if library_id is None:
+            raise BookOrbitError("reset only applies to a library override; pass library_id.")
+        if enabled is not None or trigger_on_import is not None or conditions is not None:
+            raise BookOrbitError("reset drops the whole override; pass nothing else with it.")
+        return await client.put(f"{_FETCH_PATH}/config/libraries/{library_id}", json={}) or {}
+    if enabled is None and trigger_on_import is None and not change:
+        raise BookOrbitError("Pass at least one of enabled, trigger_on_import, conditions.")
+
+    if library_id is None:
+        config = _fetch_config_body(await client.get(f"{_FETCH_PATH}/config") or {})
+        if enabled is not None:
+            config["enabled"] = enabled
+        if trigger_on_import is not None:
+            config["triggerOnImport"] = trigger_on_import
+        if change:
+            config["conditions"] = _merge_conditions(config["conditions"], change)
+        return await client.put(f"{_FETCH_PATH}/config", json=config) or {}
+
+    current = await client.get(f"{_FETCH_PATH}/config/libraries/{library_id}") or {}
+    override = dict(current.get("override") or {})
+    override = {k: v for k, v in override.items() if k in _OVERRIDE_KEYS}
+    if enabled is not None:
+        override["enabled"] = enabled
+    if trigger_on_import is not None:
+        override["triggerOnImport"] = trigger_on_import
+    if change:
+        override["conditions"] = _merge_conditions(override.get("conditions"), change)
+    return await client.put(f"{_FETCH_PATH}/config/libraries/{library_id}", json=override) or {}
+
+
+@mcp.tool(
+    annotations={"readOnlyHint": True, "idempotentHint": True, "title": "Preview metadata fetch"}
+)
+async def preview_metadata_fetch(
+    conditions: dict | None = None,
+    library_ids: list[int] | None = None,
+    sample: int = 0,
+) -> dict:
+    """Preview which books a metadata fetch rule would queue, without queueing any.
+
+    `conditions` (same shape as update_metadata_fetch_config) is merged onto the
+    global rule's conditions, so you can try a change before saving it; omit it to
+    preview the global rule as it is. Per-library overrides are not applied here
+    (run_metadata_fetch with dry_run shows those). `library_ids` limits the scope
+    (default: every library). Returns {conditions, breakdown: {total, matching,
+    neverFetched, lowScore, missingAny, missingByField, withAudio, scoreBins,
+    unscored}} and, with `sample` (1-24), {books: [{bookId, title, author,
+    metadataScore, neverFetched, missingFields, ...}]}. Each condition is counted on
+    its own whether or not it is enabled; `matching` honours the switches and
+    includes books already queued. Needs the manage_metadata_config permission.
+    """
+    if not 0 <= sample <= FETCH_PREVIEW_BOOKS_MAX:
+        raise BookOrbitError(f"sample must be 0 to {FETCH_PREVIEW_BOOKS_MAX}.")
+    base = _fetch_config_body(await client.get(f"{_FETCH_PATH}/config") or {})["conditions"]
+    if conditions is not None:
+        base = _merge_conditions(base, _validate_conditions(conditions))
+    scope: dict[str, Any] = {"conditions": base}
+    if library_ids:
+        scope["libraryIds"] = list(library_ids)
+    out: dict[str, Any] = {
+        "conditions": base,
+        "breakdown": await client.post(f"{_FETCH_PATH}/preview-breakdown", json=scope) or {},
+    }
+    if sample:
+        books = (
+            await client.post(f"{_FETCH_PATH}/preview-books", json={**scope, "limit": sample}) or {}
+        )
+        out["books"] = books.get("items") or []
+    return out
+
+
+@mcp.tool(
+    annotations={"destructiveHint": True, "openWorldHint": True, "title": "Run metadata fetch"}
+)
+async def run_metadata_fetch(
+    library_id: int | None = None,
+    ignore_cache: bool = False,
+    dry_run: bool = True,
+) -> dict:
+    """Queue every book matching the metadata fetch rule (each library's effective
+    rule) for a background metadata fetch, in all libraries or one.
+
+    With `dry_run` (the default) nothing is queued: it returns how many books each
+    library's rule matches right now, which is the most a run would queue. A run
+    uses the rule's conditions even where the rule is not `enabled` (that switch
+    only gates fetches on import). With dry_run=False the books are queued and
+    BookOrbit fetches and writes their metadata in the background, one book at a
+    time: unlocked fields are overwritten per the metadata preferences and, on
+    libraries with file writing enabled, the book files are rewritten. Lock curated
+    fields with set_field_locks first. A run also resumes a paused queue.
+    `ignore_cache` asks the providers live instead of using BookOrbit's metadata
+    cache. Follow it with get_metadata_fetch_status; stop it with
+    control_metadata_fetch("cancel"). Needs the manage_metadata_config permission.
+    Returns {dry_run, libraries: [{libraryId, libraryName, enabled, matching}],
+    total} or {queued}.
+    """
+    if not dry_run:
+        path = f"{_FETCH_PATH}/run" + (f"/{library_id}" if library_id is not None else "")
+        body = {"ignoreCache": True} if ignore_cache else {}
+        result = await client.post(path, json=body) or {}
+        return {"dry_run": False, "library_id": library_id, "queued": result.get("queued", 0)}
+
+    entries = await client.get(f"{_FETCH_PATH}/config/libraries") or []
+    if library_id is not None:
+        entries = [e for e in entries if e.get("libraryId") == library_id]
+        if not entries:
+            raise BookOrbitError(
+                f"Unknown book library id {library_id}. Use list_libraries to find ids."
+            )
+    libraries = []
+    for entry in entries:
+        conditions = _fetch_config_body(entry)["conditions"]
+        counted = (
+            await client.post(
+                f"{_FETCH_PATH}/preview-count",
+                json={"conditions": conditions, "libraryId": entry.get("libraryId")},
+            )
+            or {}
+        )
+        libraries.append(
+            {
+                "libraryId": entry.get("libraryId"),
+                "libraryName": entry.get("libraryName"),
+                "enabled": entry.get("enabled"),
+                "matching": counted.get("count", 0),
+            }
+        )
+    return {
+        "dry_run": True,
+        "libraries": libraries,
+        "total": sum(lib["matching"] for lib in libraries),
+        "next_step": "To queue them, call again with dry_run=false.",
+    }
+
+
+_FETCH_ACTIONS = {
+    "pause": "pause",
+    "resume": "resume",
+    "cancel": "cancel",
+    "retry_failed": "retry-failed",
+}
+
+
+@mcp.tool(annotations={"title": "Control metadata fetch"})
+async def control_metadata_fetch(
+    action: Literal["pause", "resume", "cancel", "retry_failed"],
+) -> dict:
+    """Control the metadata fetch queue. `pause` stops after the current book;
+    `resume` continues; `cancel` pauses and drops every queued book (failed ones
+    stay listed); `retry_failed` queues the failed books again. Needs the
+    manage_metadata_config permission. Returns BookOrbit's answer ({paused},
+    {cancelled} or {requeued})."""
+    if action not in _FETCH_ACTIONS:
+        raise BookOrbitError(f"action must be one of: {', '.join(_FETCH_ACTIONS)}.")
+    return await client.post(f"{_FETCH_PATH}/{_FETCH_ACTIONS[action]}", json={}) or {}
+
+
+@mcp.tool(
+    annotations={"readOnlyHint": True, "idempotentHint": True, "title": "Metadata fetch failures"}
+)
+async def get_metadata_fetch_failures(page: int = 1, limit: int = 50) -> dict:
+    """Books the metadata fetch job failed on, oldest first: {items: [{bookId,
+    title, libraryName, error, httpStatus, failedAt}], total, page, limit}. Pages
+    start at 1; `limit` is at most 100. Retry them with
+    control_metadata_fetch("retry_failed"). Needs the manage_metadata_config
+    permission."""
+    params = {"page": max(1, page), "limit": max(1, min(limit, FETCH_FAILED_PAGE_MAX))}
+    return await client.get(f"{_FETCH_PATH}/failed", params=params) or {}
 
 
 def main() -> None:

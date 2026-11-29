@@ -270,3 +270,58 @@ async def test_bulk_set_read_status_groups_by_status(authed):
     assert d["by_status"] == {"read": 2, "reading": 1}
     assert d["failed"][0]["book_id"] == 4
     assert route.call_count == 2  # one call per distinct valid status, not per book
+
+
+# --- narrators and series memberships ---------------------------------------------------------
+
+
+def test_plan_sends_narrators_and_series_memberships_through_bulk_edit():
+    memberships = [{"seriesName": "Dune", "seriesIndex": "1", "expectedBookCount": 6}]
+    payloads, body = server._bulk_edit_plan(
+        {
+            "narrators": {"add": ["Scott Brick"], "remove": ["Old Name"]},
+            "metadata": {"seriesMemberships": memberships},
+        }
+    )
+    assert payloads == [
+        {
+            "narrators": {"mode": "add", "values": ["Scott Brick"]},
+            "seriesMemberships": memberships,
+        },
+        {"narrators": {"mode": "remove", "values": ["Old Name"]}},
+    ]
+    assert body == {}
+
+
+def test_plan_replaces_and_clears_narrators_and_memberships():
+    payloads, body = server._bulk_edit_plan({"metadata": {"narrators": ["A", "B"]}})
+    assert payloads == [{"narrators": {"mode": "replace", "values": ["A", "B"]}}]
+    payloads, body = server._bulk_edit_plan({"clear_fields": ["narrators", "seriesMemberships"]})
+    assert payloads == [{"narrators": {"mode": "replace", "values": []}, "seriesMemberships": []}]
+    assert body == {}
+
+
+@pytest.mark.parametrize(
+    ("patch", "match"),
+    [
+        (
+            {"narrators": {"add": ["a"]}, "metadata": {"narrators": ["b"]}},
+            "both replaced and merged",
+        ),
+        ({"metadata": {"narrators": ["a"]}, "clear_fields": ["narrators"]}, "both set and cleared"),
+        ({"metadata": {"narrators": "a"}}, "list of names"),
+        ({"metadata": {"seriesMemberships": [{"name": "x"}]}}, "Unknown seriesMemberships"),
+        ({"metadata": {"seriesMemberships": [{"seriesIndex": "1"}]}}, "needs a seriesName"),
+        (
+            {"metadata": {"seriesMemberships": [{"seriesName": "x", "seriesIndex": 1}]}},
+            "is a string",
+        ),
+        (
+            {"metadata": {"seriesName": "x", "seriesMemberships": [{"seriesName": "x"}]}},
+            "not both",
+        ),
+    ],
+)
+def test_plan_rejects_bad_narrators_and_memberships(patch, match):
+    with pytest.raises(server.BookOrbitError, match=match):
+        server._bulk_edit_plan(patch)
